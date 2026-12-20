@@ -3,8 +3,10 @@ function setMsg(node, text, ok = false) {
     node.classList.toggle('ok', ok);
 }
 
+// Le fragment n'est pas envoyé au serveur dans les logs. Les anciens liens ?token= restent acceptés.
+const hashParams = new URLSearchParams(location.hash.replace(/^#/, ''));
+const token = hashParams.get('token') || new URLSearchParams(location.search).get('token') || '';
 // Le jeton est lu une fois puis retiré de l'adresse (historique, copier-coller)
-const token = new URLSearchParams(location.search).get('token') || '';
 if (token) history.replaceState(null, '', location.pathname);
 
 const forgotForm = $('#forgot-form');

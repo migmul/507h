@@ -20,7 +20,7 @@ Chaque compte gère ses contrats et ses documents ; les données sont chiffrées
 - Gunicorn en production, débogueur Werkzeug limité à localhost en développement
 - Jinja2, CSS et JS vanilla, PDF.js auto-hébergé
 - `pdfplumber` (lecture des PDF en sous-processus isolé), `cryptography` (Fernet), `segno` (QR TOTP), `python-dotenv`
-- Docker (image slim, utilisateur non-root) et GitHub Actions (publication sur GHCR)
+- Docker (image slim, utilisateur non-root) et GitHub Actions (tests et publication sur GHCR)
 
 ## Démarrage rapide
 
@@ -59,6 +59,24 @@ Copier `.env.example` vers `.env` et renseigner ce qui est nécessaire. Les clé
 | `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM` | Envoi des e-mails ; `MAIL_CONSOLE=1` écrit les e-mails dans les journaux à la place |
 | `HOST`, `DEV` | Adresse d'écoute et mode développement |
 | `PROXY_HOPS` | Nombre de proxys de confiance devant l'application (ProxyFix) |
+| `INSTANCE_DIR` | Dossier des données (`instance/` par défaut, remplacé par un dossier temporaire pendant les tests) |
+
+Dans Docker, les clés auto-générées sont stockées dans le volume. Pour qu'une copie de ce volume ne suffise pas à déchiffrer les PDF, fournir `FILE_KEY` dans l'environnement, hors du volume, et idéalement `SECRET_KEY` aussi. Conserver une copie sûre de ces clés : leur perte rend les données chiffrées illisibles. `MAIL_CONSOLE=1` est réservé au développement, car les liens des e-mails sont alors écrits dans les journaux.
+
+### Limites et quotas
+
+- 5 000 contrats, 2 000 documents et 2 Go de PDF, avec au maximum 12 documents par contrat et 10 Mo par PDF.
+- 2 000 éléments maximum par liste dans un import, sans dépasser les limites globales du compte.
+- 10 inscriptions par 15 minutes et par IP, 60 envois de documents par 15 minutes et par compte ; corps des requêtes d'authentification limité à 16 Ko.
+
+### Tests
+
+```bash
+python -m unittest discover -s tests -p "test_*.py" -v
+node --test tests/frontend.test.mjs
+```
+
+Les tests backend utilisent une instance temporaire et ne touchent jamais à la base réelle. Le workflow GitHub Actions « Tests » rejoue ces tests et vérifie la syntaxe de tous les fichiers Python et JavaScript.
 
 ## Structure du projet
 
@@ -71,13 +89,16 @@ templates/     Gabarits Jinja2
 static/        CSS, JS vanilla, visionneuse PDF.js
 changelog.md   Historique des versions (format Keep a Changelog)
 Dockerfile     Image de production
+gunicorn.conf.py  Journal d'accès sans URL ni Referer
+tests/         Tests backend et frontend
 ```
 
 ## Sécurité
 
 - Protection CSRF, en-têtes de sécurité (CSP stricte, `nosniff`, `frame-ancestors`)
 - Mots de passe hachés (Werkzeug), cookies HttpOnly / SameSite / Secure
-- Double authentification TOTP, limitation des tentatives de connexion, sessions invalidables
+- Double authentification TOTP avec anti-rejeu atomique, limitation des tentatives bornée et protégée par un verrou, sessions invalidables
+- Jetons d'e-mail à usage unique consommés atomiquement ; nouveaux liens avec jeton dans le fragment, journal Gunicorn sans URL ni Referer
 - PDF joints chiffrés au repos (Fernet), stockés hors de `/static`, téléchargement authentifié avec contrôle de propriété
 - Lecture des PDF isolée dans un sous-processus (temps et mémoire limités, environnement sans secret)
 - Utilisateur non-root dans l'image Docker, débogueur jamais exposé hors localhost

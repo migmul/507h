@@ -1,0 +1,35 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Installer les dépendances
+        run: pip install -r requirements.txt
+
+      - name: Vérifier la syntaxe Python
+        run: python -m compileall -q main.py aem.py bulletin.py reader.py gunicorn.conf.py tests
+
+      - name: Tests backend
+        run: python -m unittest discover -s tests -p "test_*.py" -v
+
+      - name: Tests frontend
+        run: node --test tests/frontend.test.mjs
+
+      - name: Vérifier la syntaxe JavaScript
+        run: find static/js -maxdepth 1 -name '*.js' -print0 | xargs -0 -n1 node --check

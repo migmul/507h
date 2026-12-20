@@ -305,6 +305,7 @@ function rowStatus(row) {
         case 'error': return [row.message, 'bulk-ko'];
         case 'working': return ['Envoi…', ''];
         case 'done': return [row.message || 'Importé', 'bulk-ok'];
+        case 'update-failed': return [row.message, 'bulk-ko'];
         default: return [row.message, 'bulk-ko'];       // failed
     }
 }
@@ -388,13 +389,17 @@ function renderRow(row) {
 }
 
 function updateBulk() {
-    const todo = bulkRows.filter((r) => ['ready', 'failed'].includes(r.state) && r.choice).length;
+    const todo = bulkRows.filter((r) => ['ready', 'failed', 'update-failed'].includes(r.state) && r.choice).length;
+    const retries = bulkRows.filter((r) => r.state === 'update-failed' && r.choice).length;
     const count = (s) => bulkRows.filter((r) => r.state === s).length;
     const toChoose = bulkRows.filter((r) => r.state === 'ready' && !r.choice).length;
     $('#bulk-summary').textContent = [`${bulkRows.length} PDF`, `${todo} prêts`, toChoose && `${toChoose} à choisir`,
         count('known') && `${count('known')} déjà joints`, count('error') && `${count('error')} en erreur`,
+        count('update-failed') && `${count('update-failed')} à réessayer`,
         count('done') && `${count('done')} importés`].filter(Boolean).join(' · ');
-    $('#bulk-run').textContent = todo ? `Importer ${todo} PDF` : 'Importer';
+    $('#bulk-run').textContent = retries === todo && todo
+        ? `Réessayer ${todo} mise${todo > 1 ? 's' : ''} à jour`
+        : todo ? `Importer ${todo} PDF` : 'Importer';
     $('#bulk-run').disabled = bulkBusy || !todo;
 }
 
@@ -549,7 +554,10 @@ async function completeContracts(todo) {
             await api(`/api/contracts/${id}`, 'PUT', { ...contractPayload(contract), ...fill });
             rows.forEach((r) => { r.message += ' · contrat mis à jour'; });
         } catch (ex) {
-            rows.forEach((r) => { r.message = `PDF joint, mais contrat non mis à jour : ${ex.message}`; });
+            rows.forEach((r) => {
+                r.state = 'update-failed';
+                r.message = `PDF joint, mais contrat non mis à jour : ${ex.message}`;
+            });
         }
     }
 }
@@ -558,12 +566,18 @@ async function runBulk() {
     if (bulkBusy) return;
     setBulkBusy(true);
     $('#bulk-error').textContent = '';
-    const todo = bulkRows.filter((r) => ['ready', 'failed'].includes(r.state) && r.choice);
+    const todo = bulkRows.filter((r) => ['ready', 'failed', 'update-failed'].includes(r.state) && r.choice);
+    const retryUpdates = new Set(todo.filter((r) => r.state === 'update-failed'));
     todo.forEach((r) => { r.state = 'working'; r.message = ''; renderRow(r); });
     try {
         await createContracts(todo);
         for (const row of todo) {
-            await attachRow(row);
+            if (retryUpdates.has(row)) {
+                row.state = 'done';
+                row.message = 'PDF déjà joint';
+            } else {
+                await attachRow(row);
+            }
             renderRow(row);
         }
         await completeContracts(todo);

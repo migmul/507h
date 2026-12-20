@@ -65,9 +65,9 @@ function renderRights(list) {
     tbody.replaceChildren();
     $('#rights-empty').hidden = list.length > 0;
     const shown = showAll.rights ? list : list.slice(0, LIMIT.rights);
-    shown.forEach((r, i) => {
+    shown.forEach((r) => {
         const tr = document.createElement('tr');
-        if (i === 0) tr.classList.add('current-row');
+        if (r.is_current) tr.classList.add('current-row');
         const period = el('td', `${fdate(r.start_date)} → ${fdate(r.end_date)}`);
         if (r.ended_early) {
             const tag = el('span', 'remplacé', 'tag');

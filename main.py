@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import io
 import json
+import math
 import os
 import re
 import secrets
@@ -45,11 +46,11 @@ from werkzeug.utils import secure_filename
 # Configuration
 # ===========================================================================
 
-APP_VERSION = "0.28.3"
+APP_VERSION = "0.28.4"
 BASE = Path(__file__).parent
 load_dotenv(BASE / ".env")
-INSTANCE = BASE / "instance"
-INSTANCE.mkdir(exist_ok=True)
+INSTANCE = Path(os.environ.get("INSTANCE_DIR", str(BASE / "instance")))
+INSTANCE.mkdir(parents=True, exist_ok=True)
 DB_PATH = INSTANCE / "507h.db"
 UPLOAD_DIR = INSTANCE / "uploads"
 UPLOAD_DIR.mkdir(exist_ok=True, mode=0o700)
@@ -61,12 +62,19 @@ UPLOAD_DIR.mkdir(exist_ok=True, mode=0o700)
 MAX_PDF = 10 * 1024 * 1024
 MAX_IMPORT_BYTES = 2 * 1024 * 1024
 MAX_IMPORT_CONTRACTS = 2000
+MAX_CONTRACTS = 5000
 MAX_DOCS_PER_CONTRACT = 12
+MAX_DOCS_PER_USER = 2000
+MAX_STORAGE_PER_USER = 2 * 1024 * 1024 * 1024
+MAX_AUTH_BODY = 16 * 1024
 KINDS = {"contrat", "aem", "bulletin"}
 MAX_RIGHTS = 50
 MAX_PAYMENTS = 1000
 MAX_LIMITS = 10
 MAX_TRAININGS = 200
+MAX_REGISTER_PER_WINDOW = 10
+MAX_UPLOADS_PER_WINDOW = 60
+MAX_LOGIN_FAILS_PER_IP = 30
 HOURS_TARGET = 507 # heures requises pour intermittence
 TRAINING_CAP = 338 # max heures de formation par droit
 HOURS_PER_DAY = 8 # heures par jour par défaut
@@ -76,6 +84,13 @@ TOKEN_TTL = {"verify": 48 * 3600, "reset": 3600, "email_change": 24 * 3600}
 TOTP_STEP = 30
 EMAIL_RE = re.compile(r"^[^@\s<>,;\"']+@[^@\s<>,;\"']+\.[^@\s<>,;\"']+$")
 MONTH_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
+AUTH_BODY_PATHS = {
+    "/api/register", "/api/login", "/api/login/2fa", "/api/logout",
+    "/api/email/send-verification", "/api/email/confirm",
+    "/api/password/forgot", "/api/password/reset",
+    "/api/2fa/setup", "/api/2fa/enable", "/api/2fa/disable", "/api/2fa/recovery",
+    "/api/account/email", "/api/account/password", "/api/account/logout-all",
+}
 
 
 PERIODS = {"12m": "12 derniers mois", "year": "Année en cours", "prev_year": "Année précédente",
@@ -356,6 +371,16 @@ def check_csrf():
         if not sent or not secrets.compare_digest(sent.encode(), session.get("csrf", "").encode()):
             abort(403)
 
+
+@app.before_request
+def limit_auth_body():
+    """Les formulaires d'authentification n'ont pas besoin de la limite de 11 Mo des PDF."""
+    if (request.method == "POST" and request.path in AUTH_BODY_PATHS
+            and (request.content_length or 0) > MAX_AUTH_BODY):
+        return err("Requête d'authentification trop volumineuse", 413)
+    return None
+
+
 # Viewer PDF.js : script, worker et wasm du site uniquement ; il peut être affiché dans une page du site
 PDFJS_CSP = (
     "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; "
@@ -388,39 +413,77 @@ def e413(_):
 
 
 FAILS = {}                      # clé -> horodatages des tentatives récentes (en mémoire)
+FAILS_LOCK = threading.Lock()   # Gunicorn utilise plusieurs threads
 MAX_FAILS, WINDOW = 5, 900      # 5 échecs par fenêtre de 15 minutes
+MAX_FAILS_KEYS = 5000
 
 
 def _recent(key, window=WINDOW):
-    """Horodatages encore valides pour `key` (les anciens sont purgés)."""
+    """Horodatages encore valides, sans créer de clé. Le verrou doit être tenu."""
     now = time.time()
-    if len(FAILS) > 5000:       # évite que le dictionnaire grossisse indéfiniment
-        for k in [k for k, v in FAILS.items() if not v or now - v[-1] > WINDOW]:
-            del FAILS[k]
-    FAILS[key] = [t for t in FAILS.get(key, []) if now - t < window]
-    return FAILS[key]
+    return [t for t in FAILS.get(key, []) if now - t < window]
 
 
-def too_many(key):
-    """True si `key` a déjà MAX_FAILS échecs récents."""
-    return len(_recent(key)) >= MAX_FAILS
+def _purge_expired():
+    """Purge les compteurs expirés. Le verrou doit être tenu."""
+    now = time.time()
+    for key, values in list(FAILS.items()):
+        if not values or now - values[-1] > WINDOW:
+            del FAILS[key]
+
+
+def _writable_recent(key, window=WINDOW):
+    """Horodatages modifiables, ou None si le dictionnaire borné est plein. Verrou requis."""
+    if key not in FAILS and len(FAILS) >= MAX_FAILS_KEYS:
+        _purge_expired()
+        if len(FAILS) >= MAX_FAILS_KEYS:
+            return None             # ne jamais évincer un compteur encore actif
+    recent = _recent(key, window)
+    FAILS[key] = recent
+    return recent
+
+
+def too_many(key, limit=MAX_FAILS):
+    """True si la limite est atteinte, ou si les compteurs pleins imposent de refuser."""
+    with FAILS_LOCK:
+        recent = _recent(key)
+        if recent:
+            FAILS[key] = recent
+        else:
+            FAILS.pop(key, None)
+            if len(FAILS) >= MAX_FAILS_KEYS:
+                _purge_expired()
+                if len(FAILS) >= MAX_FAILS_KEYS:
+                    return True
+        return len(recent) >= limit
 
 
 def record_fail(key):
-    _recent(key).append(time.time())
+    with FAILS_LOCK:
+        recent = _writable_recent(key)
+        if recent is not None:
+            recent.append(time.time())
 
 
 def clear_fails(key):
-    FAILS.pop(key, None)
+    with FAILS_LOCK:
+        FAILS.pop(key, None)
 
 
 def hit(key, limit, window=WINDOW):
     """Enregistre une tentative ; True si la limite est dépassée."""
-    recent = _recent(key, window)
-    if len(recent) >= limit:
-        return True
-    recent.append(time.time())
-    return False
+    with FAILS_LOCK:
+        recent = _writable_recent(key, window)
+        if recent is None or len(recent) >= limit:
+            return True
+        recent.append(time.time())
+        return False
+
+
+def rate_key(prefix, value):
+    """Clé de longueur fixe, sans conserver l'e-mail ou l'IP en clair en mémoire."""
+    digest = hmac.new(app.config["SECRET_KEY"].encode(), str(value).encode(), hashlib.sha256).hexdigest()
+    return f"{prefix}|{digest}"
 
 
 DUMMY_HASH = generate_password_hash("dummy-password-for-timing")
@@ -461,7 +524,7 @@ def check_password(uid, pwd):
     if too_many(key):
         return err("Trop de tentatives, réessaie dans 15 minutes", 429)
     u = get_db().execute("SELECT password_hash FROM users WHERE id=?", (uid,)).fetchone()
-    if not (u and check_password_hash(u["password_hash"], pwd)):
+    if len(pwd) > 200 or not (u and check_password_hash(u["password_hash"], pwd)):
         record_fail(key)
         return err("Mot de passe actuel incorrect", 403)
     clear_fails(key)
@@ -560,18 +623,15 @@ def make_token(db, uid, purpose, new_email=None):
 
 
 def consume_token(db, raw, purposes):
-    """Retourne la ligne du jeton s'il est valide, et le supprime (usage unique)."""
-    if not raw or len(raw) > 200:
+    """Consomme atomiquement le jeton : deux requêtes concurrentes ne peuvent pas le lire toutes les deux."""
+    if not raw or len(raw) > 200 or not purposes:
         return None
     marks = ",".join("?" * len(purposes))
     row = db.execute(
-        f"SELECT * FROM email_tokens WHERE token_hash=? AND purpose IN ({marks})",
+        f"DELETE FROM email_tokens WHERE token_hash=? AND purpose IN ({marks}) RETURNING *",
         (hash_token(raw), *purposes)).fetchone()
-    if not row:
-        return None
-    db.execute("DELETE FROM email_tokens WHERE id=?", (row["id"],))
     db.commit()
-    return row if row["expires_at"] >= time.time() else None
+    return row if row and row["expires_at"] >= time.time() else None
 
 
 def send_verification(uid, email):
@@ -582,7 +642,7 @@ def send_verification(uid, email):
         intro="Bienvenue sur 507h ! Confirme ton adresse pour finaliser ton inscription "
               "et pouvoir récupérer ton mot de passe en cas d'oubli.",
         button="Confirmer mon adresse",
-        link=f"{base_url()}/verify?token={raw}",
+        link=f"{base_url()}/verify#token={raw}",
         expires="Ce lien est valable 48 heures.",
         outro="Si tu n'as pas créé de compte sur 507h, tu peux ignorer ce message.",
         preheader="Un clic pour confirmer ton adresse e-mail.")
@@ -634,9 +694,13 @@ def verify_second_factor(db, uid, code):
         return None
     step = check_totp(secret, raw, u["totp_last_step"])
     if step:
-        db.execute("UPDATE users SET totp_last_step=? WHERE id=?", (step, uid))
+        # La condition dans l'UPDATE empêche deux threads de valider le même pas TOTP.
+        cur = db.execute("UPDATE users SET totp_last_step=? WHERE id=? AND totp_last_step < ?",
+                         (step, uid, step))
         db.commit()
-        return "totp"
+        if cur.rowcount == 1:
+            return "totp"
+        return None
     cleaned = re.sub(r"[\s-]", "", raw).lower()
     if re.fullmatch(r"[0-9a-f]{12}", cleaned):
         cur = db.execute("DELETE FROM recovery_codes WHERE user_id=? AND code_hash=?",
@@ -738,6 +802,9 @@ def finish_login(uid, session_version):
 
 @app.post("/api/register")
 def register():
+    ip_key = rate_key("register-ip", request.remote_addr or "")
+    if hit(ip_key, MAX_REGISTER_PER_WINDOW):
+        return err("Trop de créations de compte, réessaie dans 15 minutes", 429)
     data = request.get_json(silent=True) or {}
     email = str(data.get("email", "")).strip().lower()
     pwd = str(data.get("password", ""))
@@ -753,6 +820,7 @@ def register():
                          (email, generate_password_hash(pwd)))
         db.commit()
     except sqlite3.IntegrityError:
+        db.rollback()
         return err("Impossible de créer ce compte", 409)
     if mail_enabled():
         send_verification(cur.lastrowid, email)
@@ -765,12 +833,19 @@ def login():
     data = request.get_json(silent=True) or {}
     email = str(data.get("email", "")).strip().lower()
     pwd = str(data.get("password", ""))
-    key = f"{request.remote_addr}|{email}"
-    if too_many(key):
+    ip_key = rate_key("login-ip", request.remote_addr or "")
+    key = rate_key("login", f"{request.remote_addr or ''}|{email}")
+    if too_many(ip_key, MAX_LOGIN_FAILS_PER_IP) or too_many(key):
         return err("Trop de tentatives, réessaie dans 15 minutes", 429)
+    # Borne le travail de hachage même si le serveur a accepté un corps sans Content-Length.
+    if len(email) > 254 or len(pwd) > 200:
+        record_fail(ip_key)
+        record_fail(key)
+        return err("Identifiants incorrects", 401)
     u = get_db().execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
     ok = check_password_hash(u["password_hash"] if u else DUMMY_HASH, pwd)
     if not (u and ok):
+        record_fail(ip_key)
         record_fail(key)
         return err("Identifiants incorrects", 401)
     clear_fails(key)
@@ -839,10 +914,10 @@ def confirm_email():
         else:
             db.execute("UPDATE users SET email=?, email_verified=1 WHERE id=?",
                        (row["new_email"], row["user_id"]))
-            db.execute("DELETE FROM email_tokens WHERE user_id=? AND purpose='verify'",
-                       (row["user_id"],))
+            db.execute("DELETE FROM email_tokens WHERE user_id=?", (row["user_id"],))
         db.commit()
     except sqlite3.IntegrityError:
+        db.rollback()
         return err("Cette adresse est déjà utilisée par un autre compte", 409)
     return jsonify(ok=True, kind=row["purpose"])
 
@@ -852,7 +927,8 @@ def forgot_password():
     if not mail_enabled():
         return err("L'envoi d'e-mails n'est pas configuré sur ce serveur", 503)
     email = str((request.get_json(silent=True) or {}).get("email", "")).strip().lower()
-    if hit(f"forgot-ip|{request.remote_addr}", 10) or hit(f"forgot|{email}", 3):
+    if (hit(rate_key("forgot-ip", request.remote_addr or ""), 10)
+            or hit(rate_key("forgot", email), 3)):
         return err("Trop de demandes, réessaie dans 15 minutes", 429)
     if valid_email(email):
         db = get_db()
@@ -864,7 +940,7 @@ def forgot_password():
                 heading="Choisis un nouveau mot de passe",
                 intro="Tu as demandé la réinitialisation du mot de passe de ton compte 507h.",
                 button="Choisir un nouveau mot de passe",
-                link=f"{base_url()}/reset?token={raw}",
+                link=f"{base_url()}/reset#token={raw}",
                 expires="Ce lien est valable 1 heure et ne peut servir qu'une fois.",
                 outro="Si tu n'es pas à l'origine de cette demande, ignore ce message : ton mot de passe "
                       "ne changera pas. Après un changement, tous tes appareils sont déconnectés.",
@@ -1019,9 +1095,11 @@ def change_email():
         return bad
     if not mail_enabled():
         try:
-            db.execute("UPDATE users SET email=? WHERE id=?", (email, uid))
+            db.execute("UPDATE users SET email=?, email_verified=0 WHERE id=?", (email, uid))
+            db.execute("DELETE FROM email_tokens WHERE user_id=?", (uid,))
             db.commit()
         except sqlite3.IntegrityError:
+            db.rollback()
             return err("Cette adresse n'est pas disponible", 409)
         return jsonify(ok=True, message="Adresse e-mail mise à jour.")
     taken = db.execute("SELECT 1 FROM users WHERE email=? AND id<>?", (email, uid)).fetchone()
@@ -1033,7 +1111,7 @@ def change_email():
             intro="Tu as demandé à utiliser cette adresse pour ton compte 507h. "
                   "Confirme-la pour que le changement soit pris en compte.",
             button="Confirmer la nouvelle adresse",
-            link=f"{base_url()}/verify?token={raw}",
+            link=f"{base_url()}/verify#token={raw}",
             expires="Ce lien est valable 24 heures. Ton ancienne adresse reste valable jusqu'à la confirmation.",
             outro="Si tu n'es pas à l'origine de cette demande, ignore ce message : rien ne changera.",
             preheader="Confirme ta nouvelle adresse e-mail 507h.")
@@ -1076,7 +1154,7 @@ def save_preferences():
     d = request.get_json(silent=True) or {}
     try:
         annexe = int(d.get("default_annexe"))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return err("Annexe invalide")
     if annexe not in (8, 10):
         return err("Annexe invalide")
@@ -1145,7 +1223,7 @@ def import_data():
                       ("formations", raw_train)):
         if not isinstance(lst, list):
             return err(f"Format inattendu : « {name} » doit être une liste")
-    if max(len(items), len(raw_pay), len(raw_train)) > MAX_IMPORT_CONTRACTS:
+    if max(len(items), len(raw_rights or []), len(raw_pay), len(raw_limits), len(raw_train)) > MAX_IMPORT_CONTRACTS:
         return err(f"{MAX_IMPORT_CONTRACTS} éléments maximum par liste")
 
     errors, contracts, rights, pays, limits, trains = [], [], [], [], [], []
@@ -1197,12 +1275,13 @@ def import_data():
     new_t, d5 = fresh(trains, seen_t, lambda v: (v[0].lower(), v[3], v[4], v[2]))
     dup = d1 + d2 + d3 + d4 + d5
 
-    caps = (("rights", new_r, MAX_RIGHTS), ("payments", new_p, MAX_PAYMENTS),
-            ("day_limits", new_l, MAX_LIMITS), ("trainings", new_t, MAX_TRAININGS))
+    caps = (("contracts", new_c, MAX_CONTRACTS), ("rights", new_r, MAX_RIGHTS),
+            ("payments", new_p, MAX_PAYMENTS), ("day_limits", new_l, MAX_LIMITS),
+            ("trainings", new_t, MAX_TRAININGS))
     for table, new, cap in caps:
         have = db.execute(f"SELECT COUNT(*) FROM {table} WHERE user_id=?", (uid,)).fetchone()[0]
         if have + len(new) > cap:
-            return err("Limite de droits, de virements, de plafonds ou de formations dépassée")
+            return err("Limite de contrats, de droits, de virements, de plafonds ou de formations dépassée")
     try:
         db.executemany(
             "INSERT INTO contracts(user_id, employer, mission, hours, start_date, end_date,"
@@ -1270,11 +1349,16 @@ def to_cents(v):
         return None
     try:
         d = Decimal(str(v).replace(",", "."))
-    except (InvalidOperation, ValueError):
+    except (InvalidOperation, ValueError, OverflowError):
+        raise ValueError("Montant invalide")
+    if not d.is_finite():
         raise ValueError("Montant invalide")
     if d < 0 or d > Decimal("10000000"):
         raise ValueError("Montant hors limites")
-    return int((d * 100).to_integral_value())
+    try:
+        return int((d * 100).to_integral_value())
+    except (InvalidOperation, ValueError, OverflowError):
+        raise ValueError("Montant invalide")
 
 
 def parse_contract(data):
@@ -1295,7 +1379,7 @@ def parse_contract(data):
 
     try:
         annexe = int(data.get("annexe") or 8)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ValueError("Annexe invalide")
     if annexe not in (8, 10):
         raise ValueError("Annexe invalide")
@@ -1307,16 +1391,17 @@ def parse_contract(data):
             raise ValueError("Les cachets concernent l'annexe 10")
         try:
             value = float(str(raw_cachets).replace(",", "."))
-        except ValueError:
+        except (ValueError, OverflowError):
             raise ValueError("Nombre de cachets invalide")
-        if value != int(value) or value < 1:
-            raise ValueError("Nombre de cachets : entier d'au moins 1")
+        if (not math.isfinite(value) or not value.is_integer()
+                or not (1 <= value <= 1000 / CACHET_HOURS)):
+            raise ValueError(f"Nombre de cachets : entier de 1 à {1000 // CACHET_HOURS}")
         cachets = int(value)
         hours = float(cachets * CACHET_HOURS)
     else:
         try:
             hours = float(str(data.get("hours")).replace(",", "."))
-        except ValueError:
+        except (ValueError, OverflowError):
             raise ValueError("Nombre d'heures invalide")
     if not (0 < hours <= 1000):
         raise ValueError("Heures hors limites")
@@ -1327,7 +1412,7 @@ def parse_contract(data):
     else:
         try:
             days_worked = float(str(raw_days).replace(",", "."))
-        except ValueError:
+        except (ValueError, OverflowError):
             raise ValueError("Jours travaillés invalides")
         if not (0 < days_worked <= 366):
             raise ValueError("Jours travaillés : entre 0 et 366")
@@ -1424,6 +1509,9 @@ def add_contract():
     except ValueError as e:
         return err(str(e))
     db = get_db()
+    if db.execute("SELECT COUNT(*) FROM contracts WHERE user_id=?",
+                  (session["uid"],)).fetchone()[0] >= MAX_CONTRACTS:
+        return err(f"{MAX_CONTRACTS} contrats maximum par compte")
     cur = db.execute(
         "INSERT INTO contracts(user_id, employer, mission, hours, start_date, end_date,"
         " gross_cents, net_cents, comment, job_title, days_worked, annexe, cachets)"
@@ -1471,6 +1559,8 @@ def upload_document(cid):
     if not db.execute("SELECT 1 FROM contracts WHERE id=? AND user_id=?",
                       (cid, uid)).fetchone():
         return err("Contrat introuvable", 404)
+    if hit(rate_key("upload", uid), MAX_UPLOADS_PER_WINDOW):
+        return err("Trop d'envois de documents, réessaie dans 15 minutes", 429)
     kind = request.form.get("kind", "")
     f = request.files.get("file")
     if kind not in KINDS or not f:
@@ -1478,12 +1568,18 @@ def upload_document(cid):
     n = db.execute("SELECT COUNT(*) FROM documents WHERE contract_id=?", (cid,)).fetchone()[0]
     if n >= MAX_DOCS_PER_CONTRACT:
         return err(f"{MAX_DOCS_PER_CONTRACT} documents maximum par contrat")
+    usage = db.execute("SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS bytes"
+                       " FROM documents WHERE user_id=?", (uid,)).fetchone()
+    if usage["n"] >= MAX_DOCS_PER_USER:
+        return err(f"{MAX_DOCS_PER_USER} documents maximum par compte")
     data = f.read(MAX_PDF + 1)
     if len(data) > MAX_PDF:
         return err("Fichier trop volumineux (10 Mo max)", 413)
     data = clean_pdf(data)
     if data is None:
         return err("Le fichier n'est pas un PDF valide")
+    if usage["bytes"] + len(data) > MAX_STORAGE_PER_USER:
+        return err(f"Stockage maximum atteint ({MAX_STORAGE_PER_USER // (1024 ** 3)} Go par compte)")
     name = secure_filename(f.filename or "") or "document.pdf"
     if not name.lower().endswith(".pdf"):
         name += ".pdf"
@@ -1573,10 +1669,13 @@ def overlap_ratio(s, e, start, end):
     return ((min(e, end) - max(s, start)).days + 1) / ((e - s).days + 1)
 
 
-def current_right(db, uid):
+def current_right(db, uid, today=None):
+    """Droit déjà commencé ; un droit futur ne masque pas le droit précédent."""
+    today = today or date.today()
     return db.execute(
-        "SELECT * FROM rights WHERE user_id=? ORDER BY start_date DESC, id DESC LIMIT 1",
-        (uid,)).fetchone()
+        "SELECT * FROM rights WHERE user_id=? AND start_date<=?"
+        " ORDER BY start_date DESC, id DESC LIMIT 1",
+        (uid, today.isoformat())).fetchone()
 
 
 def right_dates(r):
@@ -1625,23 +1724,29 @@ def period_totals(db, uid, start, end):
     return {"hours": round(work + counted, 2), "training_hours": round(counted, 2)}
 
 
-def rights_history(db, uid):
+def rights_history(db, uid, today=None):
+    today = today or date.today()
     rows = db.execute("SELECT * FROM rights WHERE user_id=? ORDER BY start_date ASC, id ASC",
                       (uid,)).fetchall()
+    current = current_right(db, uid, today)
+    current_id = current["id"] if current else None
     out = []
     for i, r in enumerate(rows):
         fct, start, da = right_dates(r)
         end, early = da, False
-        if i + 1 < len(rows):       # un droit ouvert plus tôt remplace celui-ci
-            cut = date.fromisoformat(rows[i + 1]["start_date"]) - timedelta(days=1)
-            if cut < da:
-                end, early = cut, True
+        if i + 1 < len(rows):
+            next_start = date.fromisoformat(rows[i + 1]["start_date"])
+            if next_start <= today:     # un droit futur ne raccourcit pas encore le précédent
+                cut = next_start - timedelta(days=1)
+                if cut < da:
+                    end, early = cut, True
         tot = period_totals(db, uid, fct - timedelta(days=364), fct)
         out.append({
             "id": r["id"], "annexe": r["annexe"], "opening_type": r["opening_type"],
             "fct_date": fct.isoformat(), "start_date": start.isoformat(),
             "anniversary_date": da.isoformat(), "anniversary_input": r["anniversary_date"],
             "end_date": end.isoformat(), "ended_early": early,
+            "is_current": r["id"] == current_id,
             "aj_net": cents(r["aj_net_cents"]), "note": r["note"],
             "ref_hours": tot["hours"]})
     out.reverse()
@@ -1649,10 +1754,10 @@ def rights_history(db, uid):
 
 
 def build_overview(db, uid):
-    r = current_right(db, uid)
+    today = date.today()
+    r = current_right(db, uid, today)
     if not r:
         return None
-    today = date.today()
     fct, start, da = right_dates(r)
     days_left = (da - today).days
     status = "expired" if days_left < 0 else "soon" if days_left <= 15 else "active"
@@ -1673,7 +1778,7 @@ def build_overview(db, uid):
             "hours_total": total["hours"], "hours_done": done["hours"],
             "hours_planned": round(total["hours"] - done["hours"], 2),
             "hours_needed": round(needed, 1), "per_week": per_week,
-            "training_hours": total["training_hours"],
+            "target": HOURS_TARGET, "training_hours": total["training_hours"],
             "can_request_early": done["hours"] >= HOURS_TARGET and days_left > 0},
     }
 
@@ -1756,7 +1861,7 @@ def parse_rights(d):
 
     try:
         annexe = int(d.get("annexe"))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ValueError("Annexe invalide")
     if annexe not in (8, 10):
         raise ValueError("Annexe invalide")
@@ -1770,6 +1875,8 @@ def parse_rights(d):
         raise ValueError("Le début d'indemnisation doit suivre la fin de contrat")
     if da and da <= start:
         raise ValueError("La date anniversaire doit suivre le début d'indemnisation")
+    if not da and start >= add_year(fct):
+        raise ValueError("Le début doit précéder la date anniversaire par défaut (FCT + 1 an)")
     ajn = to_cents(d.get("aj_net"))
     if ajn is not None and not (0 < ajn <= 50000):
         raise ValueError("AJ hors limites (0 à 500 €)")
@@ -1805,7 +1912,7 @@ def parse_payment(d):
     else:
         try:
             days = int(days)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             raise ValueError("Nombre de jours invalide")
         if not 0 <= days <= 31:
             raise ValueError("Jours indemnisés : 0 à 31")
@@ -1942,7 +2049,7 @@ def parse_training(d):
         raise ValueError("Organisme : 120 caractères max")
     try:
         hours = float(str(d.get("hours")).replace(",", "."))
-    except ValueError:
+    except (ValueError, OverflowError):
         raise ValueError("Nombre d'heures invalide")
     if not (0 < hours <= 1000):
         raise ValueError("Heures hors limites")
@@ -2077,7 +2184,7 @@ def parse_limit(d):
         raise ValueError("Texte de l'employeur requis (80 caractères max)")
     try:
         max_days = int(d.get("max_days") or 80)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ValueError("Nombre de jours invalide")
     if not 1 <= max_days <= 366:
         raise ValueError("Jours maximum : de 1 à 366")
@@ -2332,7 +2439,7 @@ if os.environ.get("DEV") == "1":
         ctx = action_mail_context(
             "Aperçu", heading="Confirme ton adresse e-mail",
             intro="Bienvenue sur 507h ! Confirme ton adresse pour finaliser ton inscription.",
-            button="Confirmer mon adresse", link=f"{base_url()}/verify?token=exemple",
+            button="Confirmer mon adresse", link=f"{base_url()}/verify#token=exemple",
             expires="Ce lien est valable 48 heures.",
             outro="Si tu n'as pas créé de compte sur 507h, tu peux ignorer ce message.",
             preheader="Un clic pour confirmer ton adresse e-mail.")
@@ -2343,6 +2450,6 @@ if os.environ.get("DEV") == "1":
 
 if __name__ == "__main__":
     dev = os.environ.get("DEV") == "1"
-    host = os.environ.get("HOST", "0.0.0.0")
+    host = os.environ.get("HOST", "127.0.0.1")
     # Le débogueur interactif de Werkzeug exécute du code : jamais accessible depuis le réseau
     app.run(host=host, port=5007, debug=dev, use_debugger=dev and host in ("127.0.0.1", "localhost"))
