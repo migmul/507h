@@ -337,6 +337,24 @@ class AppTestCase(unittest.TestCase):
                 "anniversary_date": None,
             })
 
+    def test_net_above_gross_is_accepted_for_pay_catch_up(self):
+        uid = self.create_user()
+        self.set_session(uid)
+        response = self.post_json("/api/contracts", self.contract_data(gross="1000", net="1200"))
+        self.assertEqual(response.status_code, 201)
+        cid = response.get_json()["id"]
+        self.assertEqual(
+            self.scalar("SELECT gross_cents FROM contracts WHERE id=?", (cid,)), 100000)
+        self.assertEqual(
+            self.scalar("SELECT net_cents FROM contracts WHERE id=?", (cid,)), 120000)
+
+        response = self.client.put(
+            f"/api/contracts/{cid}", json=self.contract_data(gross="1100", net="1300"),
+            headers=self.headers())
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            self.scalar("SELECT net_cents FROM contracts WHERE id=?", (cid,)), 130000)
+
     def test_non_finite_numbers_are_rejected(self):
         for value in ("NaN", "Infinity", "-Infinity", float("nan"), float("inf")):
             with self.subTest(value=value), self.assertRaises(ValueError):

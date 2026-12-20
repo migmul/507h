@@ -3,6 +3,11 @@
 Toutes les évolutions notables de **507h** sont consignées ici.
 Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
+## [0.28.5] - 2026-12-20
+
+### Corrigé
+- Un net supérieur au brut ne bloque plus l'enregistrement : un avertissement non bloquant signale ce cas dans le formulaire et lors de la lecture d'un bulletin, car un rattrapage de paie peut l'expliquer.
+
 ## [0.28.4] - 2026-12-20
 
 ### Ajouté

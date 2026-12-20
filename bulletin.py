@@ -120,7 +120,8 @@ def parse_words(words):
     if out["end_date"] < out["start_date"]:
         warnings.append("La date de fin précède la date de début : vérifie le document.")
     if out["net"] is not None and out["net"] > out["gross"]:
-        warnings.append("Le net dépasse le brut : vérifie le document.")
+        warnings.append("Le net dépasse le brut : vérifie les montants. Un rattrapage de paie peut expliquer cet écart ; "
+                        "l’enregistrement reste possible.")
     for key, label in (("hours", "heures"), ("net", "net avant impôt")):
         if out.get(key) is None:
             warnings.append(f"{label[0].upper()}{label[1:]} non lu(e) : à renseigner à la main.")

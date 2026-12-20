@@ -106,6 +106,24 @@ function checkDup() {
     $('#save-btn').textContent = match ? 'Enregistrer quand même' : 'Enregistrer';
 }
 
+// Un rattrapage de paie peut exceptionnellement porter le net au-dessus du brut : simple avertissement.
+function checkNet() {
+    const gross = form.elements.gross.valueAsNumber;
+    const net = form.elements.net.valueAsNumber;
+    const box = $('#net-warning');
+    const show = Number.isFinite(gross) && Number.isFinite(net) && net > gross;
+    box.hidden = !show;
+    box.textContent = show
+        ? 'Le net dépasse le brut : vérifie les montants. Un rattrapage de paie peut expliquer cet écart ; '
+            + 'l’enregistrement reste possible.'
+        : '';
+}
+
+function checkWarnings() {
+    checkDup();
+    checkNet();
+}
+
 /* ---------- Filtres, tri, totaux ---------- */
 function isFiltered() {
     return Boolean(view.q || view.year || view.employer || view.status);
@@ -409,7 +427,7 @@ function renderEmployers() {
         b.type = 'button';
         b.onclick = () => {
             form.elements.employer.value = e;
-            checkDup();
+            checkWarnings();
             form.elements.mission.focus();
         };
         return b;
@@ -462,7 +480,7 @@ function openDialog(c) {
     $('#contract-delete').hidden = !c;
     setAnnexe(c ? c.annexe : defaultAnnexe);
     updateDaysHint();
-    checkDup();
+    checkWarnings();
     dialog.showModal();
 }
 
@@ -484,7 +502,7 @@ $('#cancel').onclick = closeDialog;
 $('#close-dialog').onclick = closeDialog;
 form.addEventListener('input', () => {
     syncCachets();
-    checkDup();
+    checkWarnings();
     updateDaysHint();
 });
 

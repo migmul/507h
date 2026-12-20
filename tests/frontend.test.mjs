@@ -64,6 +64,29 @@ test('le calendrier ignore les flèches pendant le chargement', () => {
     assert.equal(context.rendered, 1);
 });
 
+const checkNetSource = between(
+    read('static/js/dashboard.js'), 'function checkNet()', 'function checkWarnings()');
+test('un net supérieur au brut affiche un avertissement sans bloquer', () => {
+    const box = { hidden: true, textContent: '' };
+    const context = {
+        form: { elements: { gross: { valueAsNumber: 1000 }, net: { valueAsNumber: 1200 } } },
+        $: () => box,
+    };
+    vm.createContext(context);
+    vm.runInContext(checkNetSource, context);
+    vm.runInContext('checkNet()', context);
+    assert.equal(box.hidden, false);
+    assert.match(box.textContent, /rattrapage de paie/);
+    assert.match(box.textContent, /enregistrement reste possible/);
+
+    for (const value of [900, 1000, Number.NaN]) {
+        context.form.elements.net.valueAsNumber = value;
+        vm.runInContext('checkNet()', context);
+        assert.equal(box.hidden, true);
+        assert.equal(box.textContent, '');
+    }
+});
+
 const completeContractsSource = between(
     read('static/js/pdf-import.js'), 'async function completeContracts(todo)', 'async function runBulk()');
 test('un échec de PUT passe la ligne en update-failed', async () => {

@@ -46,7 +46,7 @@ from werkzeug.utils import secure_filename
 # Configuration
 # ===========================================================================
 
-APP_VERSION = "0.28.4"
+APP_VERSION = "0.28.5"
 BASE = Path(__file__).parent
 load_dotenv(BASE / ".env")
 INSTANCE = Path(os.environ.get("INSTANCE_DIR", str(BASE / "instance")))
@@ -1423,9 +1423,9 @@ def parse_contract(data):
         raise ValueError("Dates invalides")
     if end < start:
         raise ValueError("La date de fin précède la date de début")
+    # Un rattrapage sur le bulletin suivant peut exceptionnellement porter le net au-dessus du brut.
+    # Le formulaire et la lecture du PDF l'indiquent sans bloquer l'enregistrement.
     gross, net = to_cents(data.get("gross")), to_cents(data.get("net"))
-    if gross is not None and net is not None and net > gross:
-        raise ValueError("Le net ne peut pas dépasser le brut")
     return (employer, mission, hours, start.isoformat(), end.isoformat(),
             gross, net, comment, job_title, days_worked, annexe, cachets)
 
