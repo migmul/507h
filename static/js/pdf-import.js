@@ -238,7 +238,7 @@ function createFromAem() {
     }
     syncCachets();
     updateDaysHint();
-    checkDup();
+    checkWarnings();
     $('#form-title').textContent = aemKind === 'aem' ? 'Nouveau contrat depuis une AEM' : 'Nouveau contrat depuis un bulletin';
 
     // Le PDF part avec le formulaire, comme s'il avait été choisi dans la case correspondante
