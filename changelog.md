@@ -3,6 +3,27 @@
 Toutes les évolutions notables de **507h** sont consignées ici.
 Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
+## [0.28.4] - 2026-12-20
+
+### Ajouté
+- Tests de régression backend et frontend, avec un workflow GitHub Actions qui vérifie aussi la syntaxe Python et JavaScript.
+- Quotas par compte : 5 000 contrats, 2 000 documents et 2 Go de PDF ; limitation des inscriptions et des envois répétés de documents.
+
+### Modifié
+- Les nouveaux liens de vérification et de réinitialisation placent le jeton dans le fragment `#token=...`, absent des logs serveur ; les anciens liens restent acceptés. Le journal Gunicorn exclut désormais l'URL et le Referer.
+- La limitation des tentatives utilise un verrou, des clés de longueur fixe et un dictionnaire borné, avec un compteur IP distinct pour la connexion.
+- Les jetons d'e-mail et le pas TOTP sont consommés par une écriture atomique, sans lecture puis suppression séparées.
+- L'écoute locale par défaut est `127.0.0.1`. La documentation recommande de fournir `FILE_KEY` hors du volume pour protéger les sauvegardes.
+
+### Corrigé
+- Un changement direct d'e-mail sans SMTP réinitialise son état de vérification et révoque les anciens jetons.
+- Un droit futur ne masque plus le droit en cours et ne raccourcit son prédécesseur qu'à sa date de début ; l'historique identifie explicitement le droit courant.
+- La barre de progression Intermittence reçoit sa cible de 507 h au lieu d'afficher `NaN%`.
+- Les montants, cachets et autres nombres non finis ou hors limites sont refusés sans erreur 500.
+- Les flèches du calendrier sont ignorées pendant le chargement de ses événements.
+- Après l'échec de mise à jour d'un contrat dans l'import en masse, le nouvel essai ne renvoie pas le PDF déjà joint.
+- Les imports plafonnent les contrats et toutes les listes, et les contrats comptent dans le quota du compte.
+
 ## [0.28.3] - 2026-10-27
 
 ### Corrigé

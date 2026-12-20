@@ -307,6 +307,7 @@ async function showCalendar() {
 }
 
 function shiftCalendar(step) {
+    if (!events) return;        // les flèches peuvent être cliquées pendant le chargement
     if (isMobile()) {
         calMonth += step;
         if (calMonth < 0) {
