@@ -114,8 +114,7 @@ function checkNet() {
     const show = Number.isFinite(gross) && Number.isFinite(net) && net > gross;
     box.hidden = !show;
     box.textContent = show
-        ? 'Le net dépasse le brut : vérifie les montants. Un rattrapage de paie peut expliquer cet écart ; '
-            + 'l’enregistrement reste possible.'
+        ? 'Le net dépasse le brut : vérifie les montants.'
         : '';
 }
 

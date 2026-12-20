@@ -76,8 +76,7 @@ test('un net supérieur au brut affiche un avertissement sans bloquer', () => {
     vm.runInContext(checkNetSource, context);
     vm.runInContext('checkNet()', context);
     assert.equal(box.hidden, false);
-    assert.match(box.textContent, /rattrapage de paie/);
-    assert.match(box.textContent, /enregistrement reste possible/);
+    assert.equal(box.textContent, 'Le net dépasse le brut : vérifie les montants.');
 
     for (const value of [900, 1000, Number.NaN]) {
         context.form.elements.net.valueAsNumber = value;
